@@ -1,0 +1,29 @@
+From ab321655224913ba6b7d4dd947c8e98aa4289dfd Mon Sep 17 00:00:00 2001
+From: Iori Yanokura <ab.ioryz@gmail.com>
+Date: Wed, 23 Dec 2026 01:06:16 +0900
+Subject: [PATCH] hw/arm/arduino_uno_r4: Connect SCI1, the ESP32-S3 link, to
+ serial2
+
+---
+ hw/arm/arduino_uno_r4.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hw/arm/arduino_uno_r4.c b/hw/arm/arduino_uno_r4.c
+index 6a577ed..6547434 100644
+--- a/hw/arm/arduino_uno_r4.c
++++ b/hw/arm/arduino_uno_r4.c
+@@ -202,6 +202,11 @@ static void arduino_uno_r4_init(MachineState *machine)
+     object_property_set_int(OBJECT(&soc->sci[3]), "char-time-ns", 1000,
+                             &error_abort);
+     qdev_prop_set_chr(DEVICE(&soc->sci[2]), "chardev", serial_hd(1)); /* SCI2 */
++    /*
++     * SCI1 (P501/P502, Serial2) goes to the ESP32-S3 on the UNO R4 WiFi. The
++     * ESP32-S3 is not modelled: serial2 lets a host program stand in for it.
++     */
++    qdev_prop_set_chr(DEVICE(&soc->sci[1]), "chardev", serial_hd(2)); /* SCI1 */
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+ 
+     armv7m_load_kernel(soc->armv7m.cpu, machine->kernel_filename,
+-- 
+2.53.0
+

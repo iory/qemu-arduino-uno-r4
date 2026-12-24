@@ -1,0 +1,42 @@
+From bf96567afe3f2914233ea9ebb3414b920d293885 Mon Sep 17 00:00:00 2001
+From: Iori Yanokura <ab.ioryz@gmail.com>
+Date: Wed, 23 Dec 2026 01:42:08 +0900
+Subject: [PATCH] icount: Let align=on catch up with real time while the guest
+ sleeps
+
+With sleep=on the virtual clock advances by real time while the vCPUs
+sleep, but only by the executed instructions while they run, so the host
+time around each wake-up is lost. A FreeRTOS guest on the UNO R4, woken
+by SysTick and the AGT every millisecond, fell behind real time by about
+13% (16.5 s of guest time in 19 s). align=on only held the guest back when
+it ran ahead. Let it also warp to real time when the guest sleeps.
+---
+ accel/tcg/icount-common.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index b1b6c00..09b63dc 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -267,6 +267,18 @@ static void icount_warp_rt(void)
+                 delta = 0;
+             }
+             warp_delta = MIN(warp_delta, delta);
++        } else if (icount_align_option) {
++            /*
++             * With align=on the virtual clock should follow real time. While
++             * the vCPUs run, it advances only with the instructions, so the
++             * host time spent around each wake-up (timer callbacks, device
++             * models, the main loop) is lost, and a guest that wakes often
++             * from WFI falls behind. Catch up while it sleeps: warp at least
++             * to real time.
++             */
++            int64_t delta = clock - icount_get_locked();
++
++            warp_delta = MAX(warp_delta, delta);
+         }
+         qatomic_set(&timers_state.qemu_icount_bias,
+                     timers_state.qemu_icount_bias + warp_delta);
+-- 
+2.53.0
+

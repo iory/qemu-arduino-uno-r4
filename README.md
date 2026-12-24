@@ -19,13 +19,15 @@ on the [Releases](../../releases) page.
 | --- | --- | --- |
 | CPU | Cortex-M4F, 32 NVIC IRQs, 4 priority bits | QEMU's armv7m, including MPU, divide-by-zero trap and precise bus faults |
 | ICU | IELSRn event routing to the NVIC | IR latch cleared by software, as the FSP does in every ISR |
-| SCI0/1/2/9 | Asynchronous mode (UART), no FIFO | TXI/TEI/RXI generated the way FSP `r_sci_uart` expects |
+| SCI0/1/2/9 | Asynchronous mode (UART); 16-stage FIFO on SCI0/1 | TXI/TEI/RXI generated the way FSP `r_sci_uart` expects |
 | AGT0/1 | Timer mode | Drives `millis()` in the Arduino core |
 | PORT0..9, PFS | Output/direction/input, set/reset | Registers decoded by access width (see below) |
 | Clock generator | Always "stable" | Enough for the FSP start-up code |
 | Everything else | Unimplemented (reads as zero) | Logged with `-d unimp` |
 
-Not modelled: USB, GPT, ADC, I²C, SPI, DMA, the ESP32 on the WiFi board.
+Not modelled: USB, GPT, ADC, I²C, SPI, DMA, the ESP32 on the WiFi board. SCI1,
+the RA4M1 side of the link to that ESP32-S3, is on `serial2`, so another
+emulator (or a socket) can play the ESP32-S3.
 
 Things worth knowing when reading the code:
 
@@ -59,11 +61,17 @@ qemu-system-arm -M arduino-uno-r4 -kernel .pio/build/sim/firmware.elf \
 ```
 
 - `serial0` is **SCI9**, where `Serial` goes when the core is built with
-  `-DNO_USB`. `serial1` is SCI2 (`Serial1`, pins D0/D1).
+  `-DNO_USB`. `serial1` is SCI2 (`Serial1`, pins D0/D1). `serial2` is SCI1
+  (`Serial2`), wired to the ESP32-S3 on the UNO R4 WiFi.
 - `-icount shift=4,sleep=on` makes the CPU run at roughly 48 MHz (16 ns per
   instruction), like the real board. Without it the guest runs at host speed,
   which is much faster than the hardware and changes the timing of anything
   that races (for example two tasks printing at once).
+- Add `align=on` (`-icount shift=4,sleep=on,align=on`) when the guest talks
+  to something that runs in real time, such as an ESP32-S3 emulator, a
+  network peer or a person. It keeps guest time from running ahead of the
+  host clock, and with `patches/0009` also lets it catch up after the guest
+  slept; without that a FreeRTOS sketch fell about 13% behind real time.
 - Guest state can be inspected with QMP/HMP, e.g. `xp /1wx 0x40040020` reads
   `PORT1.PCNTR1`, whose bit 18 is the on-board LED (D13, P102).
 
