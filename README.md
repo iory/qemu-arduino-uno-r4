@@ -169,13 +169,16 @@ and publishes:
 | --- | --- | --- |
 | `…-linux-x86_64.tar.gz`, `…-linux-arm64.tar.gz` | `bin/qemu-system-arm` | glib (`libglib2.0-0`), present on almost every distribution; glibc 2.35 or newer (Ubuntu 22.04+) |
 | `…-macos-arm64.tar.gz` | `bin/qemu-system-arm` and `lib/` | Apple silicon, macOS 15 or newer |
-| `…-macos-x86_64.tar.gz` | the same, for Intel | Intel Mac, macOS 15 or newer (built on GitHub's last Intel runner, `macos-15-intel`) |
 | `…-windows-x86_64.zip` | `bin/qemu-system-arm.exe` and its DLLs | Windows 10/11 on x64 |
 | `…-windows-arm64.zip` | the same, built for ARM64 | Windows 11 on ARM (the x64 build does not work under emulation there) |
 | `…-wasm.tar.gz` | `qemu-system-arm.{js,wasm}` | see [WebAssembly](#webassembly) |
 | `…-source.tar.xz` | the complete patched QEMU tree the binaries were built from, with these scripts | |
 
 `SHA256SUMS` lists the checksums of all of them.
+
+There is no Intel Mac build any more: Homebrew dropped Intel Macs in
+September 2026, so its glib no longer installs there. The last release with
+one is `v11.1.1-unor4.5`.
 
 The macOS binary is signed ad hoc, not notarized. A tarball downloaded with a
 browser is quarantined, and macOS then refuses to run it; clear the flag once
