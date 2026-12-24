@@ -47,9 +47,7 @@ jobs:
         include:
           # macos-14 was retired on 2026-11-02: https://github.blog/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/
           - { os: macos-15, arch: arm64 }
-          # the last Intel macOS runner (until fall 2027):
-          # https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/
-          - { os: macos-15-intel, arch: x86_64 }
+          # No Intel macOS: Homebrew stopped supporting Intel Macs in September 2026 (no bottles; `brew install glib` there builds from source and failed in CI).
     steps:
       - uses: actions/checkout@v4
       - run: brew install ninja pkgconf glib
