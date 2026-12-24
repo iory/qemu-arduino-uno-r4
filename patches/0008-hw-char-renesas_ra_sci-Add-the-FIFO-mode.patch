@@ -1,0 +1,404 @@
+From a7f3fbe738299fc2f94265d33cf9977217b0f842 Mon Sep 17 00:00:00 2001
+From: Iori Yanokura <ab.ioryz@gmail.com>
+Date: Wed, 23 Dec 2026 01:18:39 +0900
+Subject: [PATCH] hw/char/renesas_ra_sci: Add the FIFO mode
+
+The FSP opens SCI0 and SCI1 of the RA4M1 with their 16-stage FIFOs, so
+Serial2 of the UNO R4 WiFi (SCI1, the link to the ESP32-S3) hung in
+R_SCI_UART_Open() waiting for FCR to read back. Model FCR, FDR, FTDRHL and
+FRDRHL with TDFE, RDF, DR and TEND as the FSP r_sci_uart driver uses them.
+---
+ hw/char/renesas_ra_sci.c         | 253 ++++++++++++++++++++++++++++++-
+ include/hw/char/renesas_ra_sci.h |   8 +
+ 2 files changed, 255 insertions(+), 6 deletions(-)
+
+diff --git a/hw/char/renesas_ra_sci.c b/hw/char/renesas_ra_sci.c
+index f32bc9b..a77dda5 100644
+--- a/hw/char/renesas_ra_sci.c
++++ b/hw/char/renesas_ra_sci.c
+@@ -2,7 +2,8 @@
+  * Renesas RA Serial Communications Interface (SCI), asynchronous mode
+  *
+  * Only what the FSP r_sci_uart driver (as used by the Arduino core) needs:
+- * interrupt-driven transmit via TXI/TEI and receive via RXI, no FIFO.
++ * interrupt-driven transmit via TXI/TEI and receive via RXI, with or
++ * without the 16-stage FIFO (FCR.FM; the FSP uses it on SCI0 and SCI1).
+  * The Arduino core's UART::write() spins until the TX-empty callback, so
+  * TXI and TEI must be generated exactly as the FSP expects or the first
+  * Serial.print() hangs.
+@@ -24,6 +25,25 @@
+ #define R_TDR   0x03
+ #define R_SSR   0x04
+ #define R_RDR   0x05
++#define R_FTDRH 0x0e    /* FTDRHL as a 16-bit register */
++#define R_FTDRL 0x0f
++#define R_FRDRH 0x10    /* FRDRHL as a 16-bit register */
++#define R_FRDRL 0x11
++#define R_FCR   0x14    /* 16 bits */
++#define R_FDR   0x16    /* 16 bits: R in 4:0, T in 12:8 */
++
++#define FCR_FM    0x0001
++#define FCR_RFRST 0x0002
++#define FCR_TFRST 0x0004
++#define FCR_DRES  0x0008
++#define FCR_TTRG(f) (((f) >> 4) & 0xf)
++#define FCR_RTRG(f) (((f) >> 8) & 0xf)
++
++/* SSR in FIFO mode (SSR_FIFO) */
++#define SSR_TDFE  0x80
++#define SSR_RDF   0x40
++#define SSR_DR    0x01
++#define SSR_FIFO_W0C (SSR_TDFE | SSR_RDF | SSR_ORER | SSR_FER | SSR_PER | SSR_DR)
+ 
+ #define SCR_TIE   0x80
+ #define SCR_RIE   0x40
+@@ -45,11 +65,95 @@ static void ra_sci_pulse(RenesasRASCIState *s, int ev)
+     qemu_irq_pulse(s->event[ev]);
+ }
+ 
++static bool ra_sci_fifo(RenesasRASCIState *s)
++{
++    return s->fcr & FCR_FM;
++}
++
++/* Received bytes in the FIFO that raise RDF; RTRG 0 behaves as 1. */
++static unsigned ra_sci_rx_trigger(RenesasRASCIState *s)
++{
++    unsigned t = FCR_RTRG(s->fcr);
++
++    return t ? t : 1;
++}
++
++/* One byte of the transmit FIFO has left the shifter. */
++static void ra_sci_fifo_tx_done(RenesasRASCIState *s)
++{
++    if (s->tx_count > 0) {
++        s->tx_count--;
++    }
++    if (s->tx_count > 0) {
++        timer_mod(s->tx_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->char_time_ns);
++    }
++    if (s->tx_count <= FCR_TTRG(s->fcr) && !(s->ssr & SSR_TDFE)) {
++        s->ssr |= SSR_TDFE;
++        if (s->scr & SCR_TIE) {
++            ra_sci_pulse(s, RA_SCI_TXI);
++        }
++    }
++    if (s->tx_count == 0) {
++        s->ssr |= SSR_TEND;
++        if (s->scr & SCR_TEIE) {
++            ra_sci_pulse(s, RA_SCI_TEI);
++        }
++    }
++}
++
++static void ra_sci_fifo_tx(RenesasRASCIState *s, uint8_t v)
++{
++    if (!(s->scr & SCR_TE) || s->tx_count >= RA_SCI_FIFO_DEPTH) {
++        return;
++    }
++    qemu_chr_fe_write_all(&s->chr, &v, 1);
++    if (s->tx_count++ == 0) {
++        timer_mod(s->tx_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->char_time_ns);
++    }
++    s->ssr &= ~SSR_TEND;
++}
++
++static uint8_t ra_sci_fifo_rx(RenesasRASCIState *s)
++{
++    uint8_t v = 0;
++
++    if (s->rx_count > 0) {
++        v = s->rx_fifo[s->rx_head];
++        s->rx_head = (s->rx_head + 1) % RA_SCI_FIFO_DEPTH;
++        s->rx_count--;
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++    return v;
++}
++
++/*
++ * Fewer bytes than RTRG wait in the receive FIFO and the line has been quiet
++ * for 15 ETU: data ready (DR), reported with RXI unless FCR.DRES selects ERI.
++ */
++static void ra_sci_rx_timeout(void *opaque)
++{
++    RenesasRASCIState *s = opaque;
++
++    if (!ra_sci_fifo(s) || s->rx_count == 0 || (s->ssr & (SSR_RDF | SSR_DR))) {
++        return;
++    }
++    s->ssr |= SSR_DR;
++    if (s->scr & SCR_RIE) {
++        ra_sci_pulse(s, (s->fcr & FCR_DRES) ? RA_SCI_ERI : RA_SCI_RXI);
++    }
++}
++
+ /* The byte in TDR has left the shifter: TDR is empty and the line idle. */
+ static void ra_sci_tx_done(void *opaque)
+ {
+     RenesasRASCIState *s = opaque;
+ 
++    if (ra_sci_fifo(s)) {
++        ra_sci_fifo_tx_done(s);
++        return;
++    }
+     s->ssr |= SSR_TDRE | SSR_TEND;
+     if (s->scr & SCR_TIE) {
+         ra_sci_pulse(s, RA_SCI_TXI);
+@@ -63,13 +167,38 @@ static int ra_sci_can_receive(void *opaque)
+ {
+     RenesasRASCIState *s = opaque;
+ 
+-    return (s->scr & SCR_RE) && !(s->ssr & SSR_RDRF);
++    if (!(s->scr & SCR_RE)) {
++        return 0;
++    }
++    if (ra_sci_fifo(s)) {
++        return RA_SCI_FIFO_DEPTH - s->rx_count;
++    }
++    return !(s->ssr & SSR_RDRF);
+ }
+ 
+ static void ra_sci_receive(void *opaque, const uint8_t *buf, int size)
+ {
+     RenesasRASCIState *s = opaque;
+ 
++    if (ra_sci_fifo(s)) {
++        for (int i = 0; i < size && s->rx_count < RA_SCI_FIFO_DEPTH; i++) {
++            s->rx_fifo[(s->rx_head + s->rx_count++) % RA_SCI_FIFO_DEPTH] =
++                buf[i];
++        }
++        if (s->rx_count >= ra_sci_rx_trigger(s)) {
++            if (!(s->ssr & SSR_RDF)) {
++                s->ssr |= SSR_RDF;
++                if (s->scr & SCR_RIE) {
++                    ra_sci_pulse(s, RA_SCI_RXI);
++                }
++            }
++        } else {
++            /* 15 ETU of an 8N1 frame (10 ETU) after the last stop bit */
++            timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      s->char_time_ns * 3 / 2);
++        }
++        return;
++    }
+     s->rdr = buf[0];
+     s->ssr |= SSR_RDRF;
+     if (s->scr & SCR_RIE) {
+@@ -77,7 +206,7 @@ static void ra_sci_receive(void *opaque, const uint8_t *buf, int size)
+     }
+ }
+ 
+-static uint64_t ra_sci_read(void *opaque, hwaddr addr, unsigned size)
++static uint64_t ra_sci_read8(void *opaque, hwaddr addr)
+ {
+     RenesasRASCIState *s = opaque;
+ 
+@@ -92,6 +221,18 @@ static uint64_t ra_sci_read(void *opaque, hwaddr addr, unsigned size)
+         return 0xff;
+     case R_SSR:
+         return s->ssr;
++    case R_FRDRH:
++        return 0;
++    case R_FRDRL:
++        return ra_sci_fifo_rx(s);
++    case R_FCR:
++        return s->fcr & 0xff;
++    case R_FCR + 1:
++        return s->fcr >> 8;
++    case R_FDR:
++        return s->rx_count;
++    case R_FDR + 1:
++        return s->tx_count;
+     case R_RDR: {
+         /*
+          * Reading RDR frees it for the next character. Latch the value
+@@ -114,8 +255,7 @@ static uint64_t ra_sci_read(void *opaque, hwaddr addr, unsigned size)
+     }
+ }
+ 
+-static void ra_sci_write(void *opaque, hwaddr addr, uint64_t val,
+-                         unsigned size)
++static void ra_sci_write8(void *opaque, hwaddr addr, uint64_t val)
+ {
+     RenesasRASCIState *s = opaque;
+     uint8_t v = val;
+@@ -159,6 +299,17 @@ static void ra_sci_write(void *opaque, hwaddr addr, uint64_t val,
+                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->char_time_ns);
+         break;
+     case R_SSR:
++        if (ra_sci_fifo(s)) {
++            s->ssr &= v | ~SSR_FIFO_W0C;
++            /* The flags stay set while their condition holds. */
++            if (s->tx_count <= FCR_TTRG(s->fcr)) {
++                s->ssr |= SSR_TDFE;
++            }
++            if (s->rx_count >= ra_sci_rx_trigger(s)) {
++                s->ssr |= SSR_RDF;
++            }
++            break;
++        }
+         s->ssr = (s->ssr & ~SSR_RW) | (v & SSR_RW);
+         s->ssr &= v | ~SSR_W0C;
+         if (!(s->ssr & SSR_RDRF)) {
+@@ -167,6 +318,41 @@ static void ra_sci_write(void *opaque, hwaddr addr, uint64_t val,
+         break;
+     case R_RDR:
+         break;
++    case R_FTDRH:
++        break;
++    case R_FTDRL:
++        ra_sci_fifo_tx(s, v);
++        break;
++    case R_FCR:
++    case R_FCR + 1: {
++        uint16_t f = addr == R_FCR ? (s->fcr & 0xff00) | v
++                                   : (s->fcr & 0x00ff) | (v << 8);
++
++        if (f & FCR_RFRST) {
++            s->rx_head = s->rx_count = 0;
++            s->ssr &= ~(SSR_RDF | SSR_DR);
++            timer_del(s->rx_timer);
++            qemu_chr_fe_accept_input(&s->chr);
++        }
++        if (f & FCR_TFRST) {
++            s->tx_count = 0;
++            timer_del(s->tx_timer);
++        }
++        /* The reset bits clear themselves one PCLK later. */
++        s->fcr = f & ~(FCR_RFRST | FCR_TFRST);
++        if (ra_sci_fifo(s)) {
++            if (s->tx_count <= FCR_TTRG(s->fcr)) {
++                s->ssr |= SSR_TDFE;
++            }
++            if (s->tx_count == 0) {
++                s->ssr |= SSR_TEND;
++            }
++        }
++        break;
++    }
++    case R_FDR:
++    case R_FDR + 1:
++        break;
+     default:
+         if (addr < sizeof(s->regs)) {
+             s->regs[addr] = v;
+@@ -177,6 +363,57 @@ static void ra_sci_write(void *opaque, hwaddr addr, uint64_t val,
+     }
+ }
+ 
++/*
++ * The 16-bit FIFO registers are accessed as a whole; FTDRHL and FRDRHL hold
++ * the data in bits 7:0 like TDR and RDR. Any other 16-bit access is two byte
++ * accesses in little-endian lanes.
++ */
++static uint64_t ra_sci_read(void *opaque, hwaddr addr, unsigned size)
++{
++    RenesasRASCIState *s = opaque;
++
++    if (size == 1) {
++        return ra_sci_read8(opaque, addr);
++    }
++    switch (addr) {
++    case R_FRDRH:
++        return ra_sci_fifo(s) ? ra_sci_fifo_rx(s) : s->rdr;
++    case R_FCR:
++        return s->fcr;
++    case R_FDR:
++        return s->rx_count | (s->tx_count << 8);
++    default:
++        return ra_sci_read8(opaque, addr) |
++               (ra_sci_read8(opaque, addr + 1) << 8);
++    }
++}
++
++static void ra_sci_write(void *opaque, hwaddr addr, uint64_t val,
++                         unsigned size)
++{
++    RenesasRASCIState *s = opaque;
++
++    if (size == 1) {
++        ra_sci_write8(opaque, addr, val);
++        return;
++    }
++    switch (addr) {
++    case R_FTDRH:
++        if (ra_sci_fifo(s)) {
++            ra_sci_fifo_tx(s, val & 0xff);
++        }
++        break;
++    case R_FCR:
++        /* high byte first, so the reset bits see the final trigger levels */
++        s->fcr = (s->fcr & 0x00ff) | (val & 0xff00);
++        ra_sci_write8(opaque, R_FCR, val & 0xff);
++        break;
++    default:
++        ra_sci_write8(opaque, addr, val & 0xff);
++        ra_sci_write8(opaque, addr + 1, (val >> 8) & 0xff);
++    }
++}
++
+ static const MemoryRegionOps ra_sci_ops = {
+     .read = ra_sci_read,
+     .write = ra_sci_write,
+@@ -184,7 +421,7 @@ static const MemoryRegionOps ra_sci_ops = {
+     .valid.min_access_size = 1,
+     .valid.max_access_size = 4,
+     .impl.min_access_size = 1,
+-    .impl.max_access_size = 1,
++    .impl.max_access_size = 2,
+ };
+ 
+ static void ra_sci_reset(DeviceState *dev)
+@@ -196,8 +433,11 @@ static void ra_sci_reset(DeviceState *dev)
+     s->scr = 0;
+     s->ssr = SSR_TDRE | SSR_TEND;
+     s->rdr = 0;
++    s->fcr = 0xf800;
++    s->rx_head = s->rx_count = s->tx_count = 0;
+     memset(s->regs, 0, sizeof(s->regs));
+     timer_del(s->tx_timer);
++    timer_del(s->rx_timer);
+ }
+ 
+ static void ra_sci_realize(DeviceState *dev, Error **errp)
+@@ -205,6 +445,7 @@ static void ra_sci_realize(DeviceState *dev, Error **errp)
+     RenesasRASCIState *s = RENESAS_RA_SCI(dev);
+ 
+     s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ra_sci_tx_done, s);
++    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ra_sci_rx_timeout, s);
+     qemu_chr_fe_set_handlers(&s->chr, ra_sci_can_receive, ra_sci_receive,
+                              NULL, NULL, s, NULL, true);
+ }
+diff --git a/include/hw/char/renesas_ra_sci.h b/include/hw/char/renesas_ra_sci.h
+index 689bff3..a14f87a 100644
+--- a/include/hw/char/renesas_ra_sci.h
++++ b/include/hw/char/renesas_ra_sci.h
+@@ -20,6 +20,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RenesasRASCIState, RENESAS_RA_SCI)
+  *  + sysbus IRQ 0..3: RXI, TXI, TEI, ERI events (pulses, to the ICU)
+  *  + chardev property "chardev"
+  */
++#define RA_SCI_FIFO_DEPTH 16
++
+ enum { RA_SCI_RXI, RA_SCI_TXI, RA_SCI_TEI, RA_SCI_ERI, RA_SCI_NUM_EVENTS };
+ 
+ struct RenesasRASCIState {
+@@ -32,6 +34,12 @@ struct RenesasRASCIState {
+     int64_t char_time_ns;
+ 
+     uint8_t smr, brr, scr, ssr, rdr;
++    /* FIFO mode (FCR.FM = 1), used by the FSP on SCI0 and SCI1 */
++    QEMUTimer *rx_timer;
++    uint16_t fcr;
++    uint8_t rx_fifo[RA_SCI_FIFO_DEPTH];
++    uint8_t rx_head, rx_count;
++    uint8_t tx_count;
+     uint8_t regs[0x40];            /* SCMR, SEMR, SNFR, SPTR, ... kept as-is */
+ };
+ 
+-- 
+2.53.0
+
